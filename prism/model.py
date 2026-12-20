@@ -259,9 +259,21 @@ class NDFPolynomialVAE(nn.Module):
         coefficients = self.decoder(latent)
         return self._decode_coefficients(latent, poly_basis, coefficients)
 
+    def decode_components(
+        self, latent: torch.Tensor, poly_basis: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Decode coefficients, the bounded residual field, and their final NDF grid."""
+        coefficients = self.decoder(latent)
+        return self._decode_components(latent, poly_basis, coefficients)
+
     def _decode_coefficients(
         self, latent: torch.Tensor, poly_basis: torch.Tensor, coefficients: torch.Tensor
     ) -> torch.Tensor:
+        return self._decode_components(latent, poly_basis, coefficients)[2]
+
+    def _decode_components(
+        self, latent: torch.Tensor, poly_basis: torch.Tensor, coefficients: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if poly_basis.shape not in (
             (self.num_poly_terms, self.input_dim),
             (self.input_dim, self.num_poly_terms),
@@ -269,10 +281,11 @@ class NDFPolynomialVAE(nn.Module):
             raise ValueError("poly_basis dimensions do not match this model")
         basis_kn = poly_basis if poly_basis.shape[0] == self.num_poly_terms else poly_basis.T
         base = torch.relu(coefficients @ basis_kn)
-        if self.residual_decoder is None:
-            return base
-        basis_mask = (basis_kn.abs().sum(dim=0) > 0).to(base.dtype)
         base_grid = base.reshape(-1, 1, self.input_grid_size, self.input_grid_size)
+        if self.residual_decoder is None:
+            residual = torch.zeros_like(base_grid)
+            return coefficients, residual, base
+        basis_mask = (basis_kn.abs().sum(dim=0) > 0).to(base.dtype)
         mask = basis_mask.reshape(1, 1, self.input_grid_size, self.input_grid_size)
         condition = latent.to(base.dtype)[:, :, None, None].expand(
             -1, -1, self.input_grid_size, self.input_grid_size
@@ -293,7 +306,8 @@ class NDFPolynomialVAE(nn.Module):
             # Bound the exploratory spatial correction to prevent it from
             # overwhelming the stable coefficient reconstruction.
             residual = 0.1 * torch.tanh(residual)
-        return (torch.relu(base_grid + residual) * mask).reshape(-1, self.input_dim)
+        ndf = (torch.relu(base_grid + residual) * mask).reshape(-1, self.input_dim)
+        return coefficients, residual, ndf
 
     def forward(
         self,

@@ -133,8 +133,8 @@ class DecoderExport(nn.Module):
         self.vae = vae
         self.register_buffer("basis", basis)
 
-    def forward(self, latent: torch.Tensor) -> torch.Tensor:
-        return self.vae.decode_ndf(latent, self.basis)
+    def forward(self, latent: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.vae.decode_components(latent, self.basis)
 
 
 def export_onnx(module: nn.Module, inputs: tuple[torch.Tensor, ...], path: Path,
@@ -226,7 +226,7 @@ def main() -> None:
     decoder = DecoderExport(vae.eval(), basis).eval()
     latent_example = torch.zeros((1, vae.latent_dim), dtype=torch.float32)
     export_onnx(decoder, (latent_example,), out / "vae_decoder.onnx",
-                ["latent"], ["ndf_grid_flat"])
+                ["latent"], ["zernike_coefficients", "residual_grid", "ndf_grid_flat"])
 
     # CPUExecutionProvider is the portable reference target. Engine deployments
     # can select another ORT Execution Provider after this parity run.
@@ -234,7 +234,7 @@ def main() -> None:
     retrieval_session = ort.InferenceSession(str(out / "retriever.onnx"), providers=["CPUExecutionProvider"])
     decoder_session = ort.InferenceSession(str(out / "vae_decoder.onnx"), providers=["CPUExecutionProvider"])
     grid_size = int(vae.input_grid_size)
-    comparisons: dict[str, dict[str, dict[str, float]]] = {}
+    comparisons: dict[str, dict[str, object]] = {}
 
     for prompt in PROMPTS:
         is_directional = _prompt_requests_direction(prompt)
@@ -279,8 +279,36 @@ def main() -> None:
         ort_latent = retrieval_session.run(None, predictor_feed)[0]
 
         with torch.inference_mode():
-            py_grid = decoder(torch.from_numpy(py_latent)).cpu().numpy()
-        ort_grid = decoder_session.run(None, {"latent": ort_latent})[0]
+            py_components = tuple(
+                tensor.cpu().numpy() for tensor in decoder(torch.from_numpy(py_latent))
+            )
+        ort_coefficients, ort_residual, ort_component_grid = decoder_session.run(
+            None, {"latent": py_latent}
+        )
+        ort_grid = decoder_session.run(None, {"latent": ort_latent})[2]
+        py_coefficients, py_residual, py_grid = py_components
+
+        basis_kn = basis if basis.shape[0] == vae.num_poly_terms else basis.T
+        basis_mask = (basis_kn.abs().sum(dim=0) > 0).cpu().numpy().reshape(1, grid_size, grid_size)
+        reconstructed = np.maximum(
+            np.maximum(py_coefficients @ basis_kn.cpu().numpy(), 0.0).reshape(-1, 1, grid_size, grid_size)
+            + py_residual,
+            0.0,
+        ) * basis_mask[:, None, :, :]
+        reconstruction_error = metrics(py_grid, reconstructed.reshape(py_grid.shape))
+        component_parity = {
+            "zernike_coefficients": metrics(py_coefficients, ort_coefficients),
+            "residual_grid": metrics(py_residual, ort_residual),
+            "ndf_grid_flat": metrics(py_grid, ort_component_grid),
+            "component_reconstruction": reconstruction_error,
+        }
+        for component_name, component_metrics in component_parity.items():
+            if component_metrics["max_abs"] > 1.0e-4:
+                raise RuntimeError(
+                    f"Decoder {component_name} parity failed for {prompt!r}: "
+                    f"max_abs={component_metrics['max_abs']:.8g}"
+                )
+
         recenter = directional_retrieval and is_directional
         if recenter:
             py_grid = _recenter_ndf_batch(torch.from_numpy(py_grid.reshape(1, grid_size, grid_size)))[0].numpy().reshape(1, -1)
@@ -290,6 +318,7 @@ def main() -> None:
             "directional_correction_applied": recenter,
             "embedding": metrics(py_embedding, ort_embedding),
             "latent": metrics(py_latent, ort_latent),
+            "decoder_components": component_parity,
             "ndf": metrics(py_grid, ort_grid),
         }
         # Keep the exact reference/ORT arrays for downstream C++ smoke tests.
@@ -319,6 +348,19 @@ def main() -> None:
             "grid_size": vae.input_grid_size,
             "basis_type": vae_meta.get("basis_type"),
             "residual_decoder_version": vae_meta.get("residual_decoder_version"),
+            "decoder_outputs": {
+                "zernike_coefficients": [1, vae.num_poly_terms],
+                "residual_grid": [1, 1, vae.input_grid_size, vae.input_grid_size],
+                "ndf_grid_flat": [1, vae.input_dim],
+                "residual_semantics": (
+                    "signed residual after the model's V3 0.1*tanh bound"
+                    if vae.residual_decoder_version == 3
+                    else "zero grid because the checkpoint has no residual decoder"
+                    if vae.residual_decoder is None
+                    else "signed residual decoder output without the V3 bound"
+                ),
+                "reconstruction": "ReLU(ReLU(coefficients @ zernike_basis) + residual) * unit_disk_mask",
+            },
         },
         "text_checkpoint_metadata": {
             key: text_meta.get(key) for key in (
